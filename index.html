@@ -1,0 +1,268 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<title>GeoCampo</title>
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.css">
+<style>
+*{box-sizing:border-box}
+html,body{margin:0;height:100%}
+body{font-family:-apple-system,Segoe UI,Arial,sans-serif;display:flex;height:100vh;height:100dvh;color:#222}
+#map{flex:1;min-width:0;min-height:0}
+#side{width:340px;padding:12px;overflow-y:auto;background:#f6f7f4;border-left:1px solid #ccc;padding-bottom:calc(14px + env(safe-area-inset-bottom))}
+h1{font-size:18px;margin:0 0 8px}
+button{cursor:pointer;border:1px solid #888;background:#fff;border-radius:8px;padding:9px 12px;font-size:15px;margin:2px 0}
+button.main{background:#1976d2;color:#fff;border-color:#1976d2;width:100%;font-weight:600}
+label{display:block;font-size:12px;margin-top:8px;color:#555}
+input,select,textarea{width:100%;padding:8px;font-size:16px;border:1px solid #aaa;border-radius:6px;font-family:inherit}
+.chip{display:flex;align-items:center;gap:8px;font-size:14px;color:#222;margin:0;padding:5px 0}
+.chip input{width:20px;height:20px;margin:0}
+.dot{width:14px;height:14px;border-radius:3px;display:inline-block;border:1px solid #0004;flex:none}
+.stages button{width:100%;text-align:left;display:flex;align-items:center;gap:8px}
+.stages button.on{outline:3px solid #222}
+hr{border:0;border-top:1px solid #ccc;margin:12px 0}
+.small{font-size:12px;color:#666}
+.row{display:flex;gap:6px}.row button{flex:1}
+#toggle{display:none;position:sticky;top:-12px;width:100%;z-index:5;background:#fff}
+#vacio{display:none;background:#fff3cd;border:1px solid #e0c46c;border-radius:8px;padding:8px;font-size:14px;margin:8px 0}
+@media (max-width:700px){
+  body{flex-direction:column}
+  #side{width:100%;height:46%;border-left:0;border-top:1px solid #999}
+  #side.min{height:56px;overflow:hidden}
+  #toggle{display:block}
+}
+</style>
+</head>
+<body>
+<div id="map"></div>
+<div id="side">
+  <button id="toggle">▾ Ocultar panel</button>
+  <h1>GeoCampo</h1>
+
+  <div id="vacio">Aún no hay parcelas. Pulsa <b>"Importar respaldo"</b> (abajo) y elige el archivo .json que te compartieron.</div>
+
+  <div class="row"><input id="buscar" placeholder="Buscar ID o dueño"><button id="btnBuscar" style="flex:none">Ir</button></div>
+  <div class="small" id="buscarMsg"></div>
+
+  <button class="main" id="btnLoc" style="margin-top:8px">📍 Activar mi ubicación</button>
+  <button id="btnLocOff" style="display:none;width:100%">Apagar ubicación</button>
+  <div class="small" id="locMsg"></div>
+
+  <div id="form" style="display:none">
+    <hr>
+    <div class="row" style="align-items:center"><b id="pid" style="flex:1"></b><span class="small" id="parea"></span><button id="btnCerrar" style="flex:none">✕</button></div>
+    <label>Propietario</label><input id="owner">
+    <label>Teléfono</label><input id="phone" inputmode="tel">
+    <label>Cultivo</label>
+    <select id="crop"><option value="">—</option><option>Maíz</option><option>Sorgo</option><option>Trigo</option><option>Avena</option><option>Cebada</option><option>Alfalfa</option></select>
+    <label>Observaciones</label><textarea id="obs" rows="3"></textarea>
+    <label>Etapa</label>
+    <div class="stages" id="stages"></div>
+  </div>
+
+  <hr>
+  <b>Ver parcelas por etapa</b>
+  <div class="row" style="margin-top:4px"><button id="btnTodas">Todas</button><button id="btnActivas">Solo activas</button></div>
+  <div id="filtros"></div>
+  <div class="small" id="mostrando"></div>
+  <div id="resumen" style="margin-top:6px"></div>
+
+  <hr>
+  <b>Respaldo</b>
+  <p class="small">Los datos se guardan solo en este dispositivo. Exporta un respaldo al terminar cada día.</p>
+  <button id="btnExp" style="width:100%">Exportar respaldo</button>
+  <div class="small" id="ultimo"></div>
+  <button id="btnImp" style="width:100%">Importar respaldo</button>
+  <input type="file" id="file" accept=".json,application/json" style="display:none">
+</div>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.js"></script>
+<script>
+const $=id=>document.getElementById(id);
+const esc=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const STAGES=[
+ {k:'disp',n:'Disponible (sin asignar)',c:'#cfd8dc'},
+ {k:'act',n:'Activa (sin trabajar)',c:'#455a64'},
+ {k:'des',n:'Desmenuzada',c:'#fb8c00'},
+ {k:'ras',n:'Rastrillada',c:'#fdd835'},
+ {k:'emp',n:'Empacada',c:'#1e88e5'},
+ {k:'rec',n:'Recogida',c:'#43a047'}
+];
+const ACTIVAS=['act','des','ras','emp'];
+const col=k=>STAGES.find(s=>s.k===k).c;
+const KEY='geocampo_parcelas',KEYB='geocampo_ultimo_respaldo';
+const touch=L.Browser.mobile||L.Browser.touch;
+const movil=()=>matchMedia('(max-width:700px)').matches;
+let parcels=[],layers={},sel=null,visible={};
+STAGES.forEach(s=>visible[s.k]=true);
+
+// ---- Mapa ----
+const sat=L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',{maxZoom:20,maxNativeZoom:18,attribution:'Imágenes © Esri'});
+const osm=L.tileLayer('https://{s}.tile.openstreetmap.fr/osmfr/{z}/{x}/{y}.png',{subdomains:'abc',maxZoom:20,maxNativeZoom:19,attribution:'© OpenStreetMap, tiles OSM France'});
+const esri='https://server.arcgisonline.com/ArcGIS/rest/services/Reference/';
+const nombres=L.tileLayer(esri+'World_Boundaries_and_Places/MapServer/tile/{z}/{y}/{x}',{maxZoom:20,maxNativeZoom:18,attribution:'Nombres © Esri'});
+const calles=L.tileLayer(esri+'World_Transportation/MapServer/tile/{z}/{y}/{x}',{maxZoom:20,maxNativeZoom:18});
+const map=L.map('map',{layers:[sat,nombres,calles],preferCanvas:true,renderer:L.canvas({tolerance:8})}).setView([20.2125,-100.8826],13);
+L.control.layers({'Satélite':sat,'Calles (OSM)':osm},{'Nombres':nombres,'Calles principales':calles},{collapsed:true}).addTo(map);
+const grupo=L.layerGroup().addTo(map);
+map.createPane('yo').style.zIndex=650;
+const svgYo=L.svg({pane:'yo'});
+
+// ---- Datos ----
+function limpiar(d){
+  return d.filter(p=>p&&p.id&&Array.isArray(p.coords)&&p.coords.length>=3).map(p=>{
+    if(!STAGES.some(s=>s.k===p.stage))p.stage='disp';return p});
+}
+function load(){try{const d=JSON.parse(localStorage.getItem(KEY));parcels=Array.isArray(d)?limpiar(d):[]}catch(e){parcels=[]}}
+let avisoSave=false;
+function save(){try{localStorage.setItem(KEY,JSON.stringify(parcels))}catch(e){if(!avisoSave){avisoSave=true;alert('No se pudo guardar en este navegador. Exporta un respaldo.')}}}
+function ha(p){
+  if(typeof p.ha==='number')return p.ha;
+  const k=Math.cos(p.coords[0][0]*Math.PI/180)*111320;let a=0;
+  for(let i=0;i<p.coords.length;i++){
+    const q=p.coords[(i+1)%p.coords.length];
+    a+=p.coords[i][1]*k*q[0]*110540-q[1]*k*p.coords[i][0]*110540;
+  }
+  return Math.abs(a)/2/10000;
+}
+const style=(p,s)=>({color:s?'#000':'#fff',weight:s?4:(p.stage==='disp'?1:3),fillColor:col(p.stage),fillOpacity:p.stage==='disp'?.45:.65});
+const tip=p=>esc(p.id)+(p.owner?' · '+esc(p.owner):'');
+
+function crear(p){
+  const poly=L.polygon(p.coords,style(p,false));
+  poly.on('click',()=>select(p));
+  if(!touch)poly.bindTooltip(tip(p),{sticky:true});
+  layers[p.id]=poly;
+}
+function contarVisibles(){
+  const n=parcels.filter(p=>visible[p.stage]).length;
+  $('mostrando').textContent='Mostrando '+n+' de '+parcels.length+' parcelas';
+}
+function applyFilter(){
+  grupo.clearLayers();
+  parcels.forEach(p=>{if(visible[p.stage])grupo.addLayer(layers[p.id])});
+  contarVisibles();
+}
+function renderFilters(){
+  const c={};STAGES.forEach(s=>c[s.k]=0);parcels.forEach(p=>c[p.stage]++);
+  $('filtros').innerHTML=STAGES.map(s=>`<label class="chip"><input type="checkbox" data-k="${s.k}" ${visible[s.k]?'checked':''}><span class="dot" style="background:${s.c}"></span>${s.n} <b>${c[s.k]}</b></label>`).join('');
+  document.querySelectorAll('#filtros input').forEach(i=>i.onchange=()=>{visible[i.dataset.k]=i.checked;applyFilter()});
+  const act=parcels.filter(p=>ACTIVAS.includes(p.stage)).reduce((a,p)=>a+ha(p),0);
+  $('resumen').innerHTML='<b>Hectáreas activas pendientes: '+act.toFixed(1)+' ha</b>';
+}
+function construir(){
+  grupo.clearLayers();layers={};sel=null;$('form').style.display='none';
+  parcels.forEach(crear);applyFilter();renderFilters();
+  $('vacio').style.display=parcels.length?'none':'block';
+  if(parcels.length)map.fitBounds(L.featureGroup(Object.values(layers)).getBounds());
+}
+
+// ---- Ficha ----
+function renderStageBtns(p){
+  $('stages').innerHTML=STAGES.map(s=>`<button data-k="${s.k}" class="${p.stage===s.k?'on':''}"><span class="dot" style="background:${s.c}"></span>${s.n}</button>`).join('');
+  document.querySelectorAll('#stages button').forEach(b=>b.onclick=()=>setStage(p,b.dataset.k));
+}
+function setStage(p,k){
+  p.stage=k;p.mod=new Date().toISOString();save();
+  layers[p.id].setStyle(style(p,p===sel));
+  if(visible[k])grupo.addLayer(layers[p.id]);else grupo.removeLayer(layers[p.id]);
+  renderStageBtns(p);renderFilters();contarVisibles();
+}
+function select(p){
+  if(sel&&layers[sel.id])layers[sel.id].setStyle(style(sel,false));
+  sel=p;layers[p.id].setStyle(style(p,true));layers[p.id].bringToFront();
+  $('form').style.display='block';
+  $('pid').textContent=p.id;$('parea').textContent=ha(p).toFixed(2)+' ha';
+  for(const f of ['owner','phone','crop','obs'])$(f).value=p[f]||'';
+  renderStageBtns(p);
+  if(movil()&&$('side').classList.contains('min'))togglePanel();
+}
+for(const f of ['owner','phone','crop','obs'])
+  $(f).addEventListener('input',e=>{
+    if(!sel)return;sel[f]=e.target.value;sel.mod=new Date().toISOString();save();
+    const t=layers[sel.id].getTooltip();if(t)t.setContent(tip(sel));
+  });
+$('btnCerrar').onclick=()=>{if(sel)layers[sel.id].setStyle(style(sel,false));sel=null;$('form').style.display='none'};
+
+// ---- Panel móvil ----
+function togglePanel(){
+  const s=$('side');s.classList.toggle('min');
+  $('toggle').textContent=s.classList.contains('min')?'▴ Mostrar panel':'▾ Ocultar panel';
+  setTimeout(()=>map.invalidateSize(),50);
+}
+$('toggle').onclick=togglePanel;
+
+// ---- Filtros rápidos ----
+$('btnTodas').onclick=()=>{STAGES.forEach(s=>visible[s.k]=true);renderFilters();applyFilter()};
+$('btnActivas').onclick=()=>{STAGES.forEach(s=>visible[s.k]=ACTIVAS.includes(s.k));renderFilters();applyFilter()};
+
+// ---- Búsqueda ----
+let lastQ='',idx=0;
+function buscar(){
+  const q=$('buscar').value.trim().toLowerCase();if(!q)return;
+  const m=parcels.filter(p=>p.id.toLowerCase().includes(q)||(p.owner||'').toLowerCase().includes(q));
+  if(!m.length){$('buscarMsg').textContent='Sin resultados';return}
+  idx=(q===lastQ)?(idx+1)%m.length:0;lastQ=q;
+  const p=m[idx];
+  if(!visible[p.stage]){visible[p.stage]=true;renderFilters();applyFilter()}
+  select(p);map.fitBounds(layers[p.id].getBounds(),{maxZoom:17});
+  $('buscarMsg').textContent='Resultado '+(idx+1)+' de '+m.length+(m.length>1?' (pulsa "Ir" para el siguiente)':'');
+}
+$('btnBuscar').onclick=buscar;
+$('buscar').addEventListener('keydown',e=>{if(e.key==='Enter')buscar()});
+
+// ---- Ubicación en tiempo real ----
+let watchId=null,yo=null,prec=null;
+function apagarUbi(){
+  if(watchId!==null)navigator.geolocation.clearWatch(watchId);
+  watchId=null;if(yo){map.removeLayer(yo);map.removeLayer(prec)}yo=prec=null;
+  $('btnLoc').textContent='📍 Activar mi ubicación';$('btnLocOff').style.display='none';$('locMsg').textContent='';
+}
+$('btnLocOff').onclick=apagarUbi;
+$('btnLoc').onclick=()=>{
+  if(watchId!==null){if(yo)map.setView(yo.getLatLng(),Math.max(map.getZoom(),16));return}
+  if(!navigator.geolocation){$('locMsg').textContent='Este navegador no permite ubicación.';return}
+  if(!window.isSecureContext){$('locMsg').textContent='La ubicación solo funciona con la página publicada (https).';return}
+  $('locMsg').textContent='Buscando señal GPS...';$('btnLocOff').style.display='block';
+  watchId=navigator.geolocation.watchPosition(pos=>{
+    const ll=[pos.coords.latitude,pos.coords.longitude];
+    if(!yo){
+      prec=L.circle(ll,{renderer:svgYo,radius:pos.coords.accuracy,color:'#1976d2',weight:1,fillOpacity:.12,interactive:false}).addTo(map);
+      yo=L.circleMarker(ll,{renderer:svgYo,radius:7,color:'#fff',weight:3,fillColor:'#1976d2',fillOpacity:1,interactive:false}).addTo(map);
+      map.setView(ll,Math.max(map.getZoom(),16));
+      $('btnLoc').textContent='📍 Centrar en mi ubicación';
+    }else{yo.setLatLng(ll);prec.setLatLng(ll);prec.setRadius(pos.coords.accuracy)}
+    $('locMsg').textContent='Precisión: ±'+Math.round(pos.coords.accuracy)+' m';
+  },err=>{
+    $('locMsg').textContent=err.code===1?'Permiso de ubicación denegado. Actívalo en los ajustes del teléfono para este navegador.':'No se pudo obtener la ubicación. Revisa que el GPS esté encendido.';
+    if(err.code===1)apagarUbi();
+  },{enableHighAccuracy:true,maximumAge:3000,timeout:20000});
+};
+
+// ---- Respaldo ----
+function ultimoTxt(){try{const t=localStorage.getItem(KEYB);$('ultimo').textContent=t?'Último respaldo exportado: '+new Date(t).toLocaleString():'Aún no has exportado un respaldo.'}catch(e){}}
+$('btnExp').onclick=()=>{
+  const a=document.createElement('a');
+  a.href=URL.createObjectURL(new Blob([JSON.stringify(parcels)],{type:'application/json'}));
+  a.download='respaldo_geocampo_'+new Date().toISOString().slice(0,10)+'.json';a.click();
+  try{localStorage.setItem(KEYB,new Date().toISOString())}catch(e){}ultimoTxt();
+};
+$('btnImp').onclick=()=>$('file').click();
+$('file').onchange=e=>{
+  const f=e.target.files[0];if(!f)return;
+  const r=new FileReader();
+  r.onload=()=>{
+    try{
+      const d=limpiar(JSON.parse(r.result));if(!d.length)throw 0;
+      if(parcels.length&&!confirm('Esto reemplaza las '+parcels.length+' parcelas de este dispositivo por las '+d.length+' del archivo. Si tienes cambios sin respaldar, cancela y exporta primero. ¿Continuar?'))return;
+      parcels=d;save();construir();
+    }catch(x){alert('Archivo no válido')}
+  };
+  r.readAsText(f);e.target.value='';
+};
+
+load();construir();ultimoTxt();
+</script>
+</body>
+</html>
